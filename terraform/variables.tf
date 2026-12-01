@@ -67,3 +67,9 @@ variable "allow_unauthenticated" {
   default     = false
   description = "Grant allUsers roles/run.invoker. Exposes an intentionally vulnerable app to the internet - lab projects only."
 }
+
+variable "allowed_ip_ranges" {
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+  description = "Client IP ranges allowed by Cloud Armor policy before evaluation of default deny rule."
+}

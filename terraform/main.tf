@@ -11,11 +11,11 @@
 #   web    Flask + gunicorn, receives all HTTP traffic on :8080
 #   mysql  MySQL sidecar, reachable from `web` on 127.0.0.1:3306
 #
-# The MySQL data directory is an in-memory volume, so the database is
-# EPHEMERAL: every new instance starts empty and `web` re-seeds it from
-# data/sources.json + data/catalog.json. Scaling is pinned to one instance
-# because each instance has its own private database. For durable data use
-# Cloud SQL instead.
+# Cloud Armor and External HTTP(S) Load Balancer:
+#   - Cloud Run ingress is restricted to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER
+#     to block direct public access to the .run.app URL.
+#   - Google Cloud Armor security policy inspects incoming requests with WAF
+#     rules for SQLi and LFI/path traversal, and enforces default deny(403).
 
 terraform {
   required_version = ">= 1.5"
@@ -71,6 +71,7 @@ resource "google_project_service" "required" {
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
     "secretmanager.googleapis.com",
+    "compute.googleapis.com",
   ])
   service            = each.value
   disable_on_destroy = false
@@ -144,7 +145,8 @@ resource "google_secret_manager_secret_iam_member" "youtube_api_key" {
 resource "google_cloud_run_v2_service" "watchlist" {
   name                = var.service_name
   location            = var.region
-  ingress             = "INGRESS_TRAFFIC_ALL"
+  # Stop direct public access to .run.app URL; only allow traffic via Load Balancer
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
   deletion_protection = false
   labels              = local.labels
 
@@ -283,12 +285,139 @@ resource "google_cloud_run_v2_service" "watchlist" {
   ]
 }
 
-# Off by default: this app is intentionally vulnerable. The lab's
-# "internet-facing" Wiz findings need allow_unauthenticated = true.
+# Invocation permission for unauthenticated users through Load Balancer
 resource "google_cloud_run_v2_service_iam_member" "public" {
   count    = var.allow_unauthenticated ? 1 : 0
   name     = google_cloud_run_v2_service.watchlist.name
   location = google_cloud_run_v2_service.watchlist.location
   role     = "roles/run.invoker"
   member   = "allUsers"
+}
+
+# ----------------------------- Cloud Armor ---------------------------------
+resource "google_compute_security_policy" "watchlist_armor" {
+  name        = "${var.service_name}-armor-policy"
+  description = "Cloud Armor WAF policy for watchlist with SQLi, LFI rules and default deny"
+
+  # Rule 1000: Block SQL Injection attempts using OWASP ModSecurity Core Rule Set
+  rule {
+    action      = "deny(403)"
+    priority    = 1000
+    description = "Block SQL injection attempts (CM-0001 / CWE-89)"
+
+    match {
+      expr {
+        expression = "evaluatePreconfiguredExpr('sqli-v33-stable')"
+      }
+    }
+  }
+
+  # Rule 2000: Block Local File Inclusion & Path Traversal attempts
+  rule {
+    action      = "deny(403)"
+    priority    = 2000
+    description = "Block Local File Inclusion / Path Traversal attempts (CM-0002 / CWE-22)"
+
+    match {
+      expr {
+        expression = "evaluatePreconfiguredExpr('lfi-v33-stable')"
+      }
+    }
+  }
+
+  # Rule 3000: Allow traffic from configured trusted/allowed IP ranges
+  rule {
+    action      = "allow"
+    priority    = 3000
+    description = "Allow traffic from specified client IP ranges"
+
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = var.allowed_ip_ranges
+      }
+    }
+  }
+
+  # Default rule: Deny (403) all other public traffic
+  rule {
+    action      = "deny(403)"
+    priority    = 2147483647
+    description = "Default deny all public traffic"
+
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = ["*"]
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+# ----------------- External Application Load Balancer ----------------------
+# Serverless Network Endpoint Group (NEG) pointing to the Cloud Run service
+resource "google_compute_region_network_endpoint_group" "serverless_neg" {
+  name                  = "${var.service_name}-neg"
+  network_endpoint_type = "SERVERLESS"
+  region                = var.region
+
+  cloud_run {
+    service = google_cloud_run_v2_service.watchlist.name
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+# Backend Service linking Serverless NEG with Cloud Armor Security Policy
+resource "google_compute_backend_service" "watchlist_backend" {
+  name                  = "${var.service_name}-backend"
+  protocol              = "HTTP"
+  port_name             = "http"
+  timeout_sec           = 120
+  enable_cdn            = false
+  security_policy       = google_compute_security_policy.watchlist_armor.id
+
+  backend {
+    group = google_compute_region_network_endpoint_group.serverless_neg.id
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+# URL Map routing all HTTP requests to the backend service
+resource "google_compute_url_map" "watchlist_url_map" {
+  name            = "${var.service_name}-url-map"
+  default_service = google_compute_backend_service.watchlist_backend.id
+
+  depends_on = [google_project_service.required]
+}
+
+# Target HTTP Proxy
+resource "google_compute_target_http_proxy" "watchlist_http_proxy" {
+  name    = "${var.service_name}-http-proxy"
+  url_map = google_compute_url_map.watchlist_url_map.id
+
+  depends_on = [google_project_service.required]
+}
+
+# Global Static IP for the Load Balancer
+resource "google_compute_global_address" "watchlist_lb_ip" {
+  name        = "${var.service_name}-lb-ip"
+  description = "Global IP address for watchlist Cloud Armor Load Balancer"
+
+  depends_on = [google_project_service.required]
+}
+
+# Global Forwarding Rule exposing port 80
+resource "google_compute_global_forwarding_rule" "watchlist_forwarding_rule" {
+  name                  = "${var.service_name}-forwarding-rule"
+  ip_protocol           = "TCP"
+  port_range            = "80"
+  target                = google_compute_target_http_proxy.watchlist_http_proxy.id
+  ip_address            = google_compute_global_address.watchlist_lb_ip.address
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+
+  depends_on = [google_project_service.required]
 }
